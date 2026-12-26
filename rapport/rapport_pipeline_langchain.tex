@@ -1,0 +1,351 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{xcolor}
+\usepackage{listingsutf8}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{keyword}{RGB}{31,78,121}
+\definecolor{comment}{RGB}{0,128,0}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\scriptsize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{gray!50},
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false,
+  keywordstyle=\color{keyword}\bfseries,
+  commentstyle=\color{comment},
+  stringstyle=\color{purple},
+  captionpos=b
+}
+
+\title{Pipeline LangChain/Groq du projet \emph{report-analyser}\\
+\large Du profil ou de la question à la réponse finale}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Objectif du rapport}
+
+Ce document détaille le pipeline suivant :
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.55cm and 0.35cm,
+  box/.style={draw,rounded corners,align=center,fill=blue!5,
+              minimum width=2.45cm,minimum height=0.85cm,font=\small},
+  arrow/.style={-{Latex[length=2mm]},thick}]
+  \node[box] (input) {Profil / question};
+  \node[box,right=of input] (prompt) {ChatPromptTemplate};
+  \node[box,right=of prompt] (groq) {ChatGroq};
+  \node[box,below=of groq] (call) {Appel d'outil};
+  \node[box,left=of call] (pandas) {Pandas};
+  \node[box,left=of pandas] (tm) {ToolMessage};
+  \node[box,left=of tm] (final) {ChatGroq : réponse};
+
+  \draw[arrow] (input) -- (prompt);
+  \draw[arrow] (prompt) -- (groq);
+  \draw[arrow] (groq) -- (call);
+  \draw[arrow] (call) -- (pandas);
+  \draw[arrow] (pandas) -- (tm);
+  \draw[arrow] (tm) -- (final);
+\end{tikzpicture}
+\end{center}
+
+\noindent Dans ce projet, LangChain organise les messages, les prompts et la
+boucle d'appels d'outils. Groq fournit le modèle via \texttt{ChatGroq}. Pandas
+effectue les calculs côté serveur.
+
+\section{Étape 0 : point d'entrée}
+
+Pour un rapport initial, \texttt{create\_analysis} charge le fichier, calcule le
+profil, sérialise les données en Parquet, puis appelle \texttt{llm.write\_report}.
+
+\begin{lstlisting}[caption={Point d'entrée du rapport dans app/main.py}]
+profile = tools.profile_data(df)
+blob = tools.to_parquet(df)
+report = _call_llm(
+    llm.write_report,
+    profile,
+    tool_runner=_tool_runner(blob),
+)
+\end{lstlisting}
+
+Pour une question de suivi, la route charge l'analyse, retrouve les données
+Parquet et appelle \texttt{llm.answer\_question}.
+
+\begin{lstlisting}[caption={Point d'entrée d'une question dans app/main.py}]
+runner = _tool_runner(memory.get_dataset(analysis_id))
+answer = _call_llm(
+    llm.answer_question,
+    analysis["profile"],
+    memory.get_history(analysis_id),
+    body.question,
+    tool_runner=runner,
+)
+\end{lstlisting}
+
+Le \emph{tool runner} recharge le DataFrame depuis le blob Parquet puis construit
+une fonction qui transmet les appels du LLM à \texttt{tools.run\_tool}.
+
+\begin{lstlisting}[caption={Construction du tool runner dans app/main.py}]
+def _tool_runner(blob: bytes | None):
+    if not blob:
+        return None
+    df = tools.from_parquet(blob)
+    return lambda name, args: tools.run_tool(df, name, args)
+\end{lstlisting}
+
+\section{Étape 1 : Profil / question vers les données de contexte}
+
+Le profil n'est pas envoyé intégralement au modèle : \texttt{schema\_summary}
+produit un résumé compact destiné au prompt.
+
+\begin{lstlisting}[caption={Résumé du profil envoyé au LLM}]
+def write_report(profile: dict, tool_runner=None) -> str:
+    return _run(
+        [("system", SYSTEM),
+         ("human", REPORT_PROMPT)],
+        {"schema": tools.schema_summary(profile)},
+        tool_runner=tool_runner,
+        min_chars=40,
+    )
+\end{lstlisting}
+
+\begin{lstlisting}[caption={Question et profil}]
+def answer_question(profile, contexte, question, tool_runner=None):
+    return _run(
+        [("system", SYSTEM),
+         MessagesPlaceholder("messages"),
+         ("human", "{question}")],
+        {
+            "schema": tools.schema_summary(profile),
+            "messages": contexte,
+            "question": question,
+        },
+        tool_runner=tool_runner,
+        max_chars=config.ANSWER_MAX_CHARS,
+    )
+\end{lstlisting}
+
+\section{Étape 2 : ChatPromptTemplate}
+
+\texttt{ChatPromptTemplate.from\_messages} transforme les descriptions de
+messages et les variables en une liste de messages LangChain.
+
+\begin{lstlisting}[caption={Construction des messages dans app/llm.py}]
+chat = ChatPromptTemplate.from_messages(messages).format_messages(**variables)
+\end{lstlisting}
+
+Le modèle de système contient notamment le résumé du profil :
+
+\begin{lstlisting}[caption={Extrait du prompt système dans app/llm.py}]
+SYSTEM = (
+    "Tu es un analyste de données. "
+    "Utilise uniquement les chiffres du profil ou des résultats d'outils. "
+    "Tu peux appeler les outils fournis pour interroger les données brutes.\n"
+    "Résumé du jeu de données :\n{schema}"
+)
+\end{lstlisting}
+
+\section{Étape 3 : ChatGroq et déclaration des outils}
+
+\texttt{ChatGroq} instancie le modèle Groq configuré. Lorsque des outils sont
+disponibles, \texttt{bind\_tools} ajoute leurs spécifications à chaque appel.
+
+\begin{lstlisting}[caption={Instanciation de Groq et liaison des outils}]
+llm = ChatGroq(model=config.GROQ_MODEL, temperature=0)
+bound = llm.bind_tools(tools.TOOL_SPECS)
+\end{lstlisting}
+
+\texttt{TOOL\_SPECS} est construit à partir des fonctions et des modèles Pydantic
+des outils.
+
+\begin{lstlisting}[caption={Construction des specifications d'outils dans app/tools.py}]
+TOOL_SPECS = [
+    {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": TOOL_DESCRIPTIONS[name],
+            "parameters": model.model_json_schema(),
+        },
+    }
+    for name, (_, model) in TOOLS.items()
+]
+\end{lstlisting}
+
+\section{Étape 4 : appel d'outil demandé par le modèle}
+
+Le modèle renvoie un objet \texttt{AIMessage} pouvant contenir des appels
+d'outils dans \texttt{tool\_calls}. La boucle parcourt ces appels.
+
+\begin{lstlisting}[caption={Boucle d'appels d'outils dans app/llm.py}]
+for _ in range(config.MAX_STEPS):
+    ai = bound.invoke(chat)
+    calls = getattr(ai, "tool_calls", None) or []
+    if not calls:
+        return (ai.content or "").strip()
+    chat.append(ai)
+    for call in calls:
+        result = tool_runner(call["name"], call.get("args") or {})
+\end{lstlisting}
+
+\texttt{tool\_runner} appelle finalement \texttt{run\_tool}. Ce dernier valide les
+arguments avec le modèle Pydantic correspondant, puis invoque la bonne fonction
+Pandas.
+
+\begin{lstlisting}[caption={Dispatch et validation des arguments dans app/tools.py}]
+def run_tool(df: pd.DataFrame, name: str, raw_args: dict) -> dict:
+    if name not in TOOLS:
+        raise ToolError(f"Outil inconnu : {name}")
+    func, model = TOOLS[name]
+    args = model.model_validate(raw_args or {})
+    return func(df, args)
+\end{lstlisting}
+
+\section{Étape 5 : calcul Pandas}
+
+Chaque outil reçoit le DataFrame rechargé et les arguments validés. Par exemple,
+\texttt{aggregate} peut produire une moyenne simple ou une agrégation par groupe.
+
+\begin{lstlisting}[caption={Exemple d'outil Pandas : agrégation}]
+def aggregate(df: pd.DataFrame, args: AggregateArgs) -> dict:
+    if args.group_by is not None:
+        values = _values(df, args.column, args.op)
+        groups = _series(df, args.group_by)
+        valid = groups.notna() & values.notna()
+        grouped = values[valid].groupby(
+            groups[valid].astype(str)
+        ).agg(args.op).head(MAX_GROUPES)
+        return {
+            "colonne": args.column,
+            "operation": args.op,
+            "group_by": args.group_by,
+            "groupes": [
+                {"groupe": str(k), "valeur": _clean(v)}
+                for k, v in grouped.items()
+            ],
+        }
+    values = _values(df, args.column, args.op)
+    return {
+        "colonne": args.column,
+        "operation": args.op,
+        "valeur": _clean(values.agg(args.op)),
+    }
+\end{lstlisting}
+
+\section{Étape 6 : ToolMessage contenant le résultat Pandas}
+
+Le résultat Python est converti en JSON. S'il dépasse la limite configurée,
+\texttt{MAX\_TOOL\_CHARS}, il est tronqué. Puis LangChain l'ajoute à la
+conversation sous forme de \texttt{ToolMessage}.
+
+\begin{lstlisting}[caption={Retour du resultat d'outil au modele}]
+payload = json.dumps(result, ensure_ascii=False)
+if len(payload) > config.MAX_TOOL_CHARS:
+    payload = payload[:config.MAX_TOOL_CHARS] + u"..."
+chat.append(ToolMessage(
+    content=payload,
+    tool_call_id=call["id"],
+))
+\end{lstlisting}
+
+\section{Étape 7 : nouveau passage ChatGroq et réponse finale}
+
+Après avoir ajouté le \texttt{AIMessage} demandant l'outil et les
+\texttt{ToolMessage}, la boucle rappelle le modèle avec le contexte enrichi.
+
+\begin{lstlisting}[caption={Fin de la boucle et appel final}]
+chat.append(ai)
+# Les ToolMessage sont ajoutes ci-dessus.
+# Iteration suivante : le modele voit la demande d'outil
+# et le resultat, puis peut terminer sans nouvel appel.
+ai = bound.invoke(chat)
+\end{lstlisting}
+
+Lorsque le modèle ne demande plus d'outil, son contenu est considéré comme la
+réponse finale.
+
+\begin{lstlisting}[caption={Extraction de la reponse finale}]
+calls = getattr(ai, "tool_calls", None) or []
+if not calls:
+    return (ai.content or "").strip()
+\end{lstlisting}
+
+Si la limite \texttt{MAX\_STEPS} est atteinte, un dernier message humain demande
+au modèle de répondre avec les informations déjà disponibles.
+
+\begin{lstlisting}[caption={Limite de la boucle d'outils}]
+chat.append(HumanMessage(
+    "Limite d'appels d'outils atteinte. "
+    "Réponds avec les informations disponibles."
+))
+return (llm.invoke(chat).content or "").strip()
+\end{lstlisting}
+
+\section{Exemple complet de flux}
+
+Pour une question comme « Quelle est la moyenne de la colonne ventes ? » :
+
+\begin{enumerate}
+  \item \texttt{answer\_question} reçoit le profil, l'historique et la question.
+  \item \texttt{ChatPromptTemplate} construit les messages LangChain.
+  \item \texttt{ChatGroq} reçoit le prompt et les spécifications d'outils.
+  \item Le modèle demande par exemple
+        \texttt{aggregate(column="ventes", op="mean")}.
+  \item \texttt{run\_tool} valide les arguments et appelle \texttt{aggregate}.
+  \item Pandas calcule la moyenne sur le DataFrame.
+  \item Le résultat est placé dans un \texttt{ToolMessage}.
+  \item \texttt{ChatGroq} reçoit ce message lors de l'itération suivante.
+  \item Le modèle formule une réponse en langage naturel.
+\end{enumerate}
+
+\section{Résumé des responsabilités}
+
+\begin{center}
+\begin{tabular}{p{3.3cm}p{10.2cm}}
+\hline
+\textbf{Composant} & \textbf{Responsabilité} \\
+\hline
+FastAPI / \texttt{main.py} & Réception des fichiers et des questions,
+chargement du profil, création du runner. \\
+\texttt{ChatPromptTemplate} & Construction des messages LangChain à partir des
+templates et des variables. \\
+\texttt{ChatGroq} & Appel du modèle hébergé par Groq. \\
+\texttt{bind\_tools} & Fourniture au modèle des outils disponibles et de leur
+schéma JSON. \\
+\texttt{tool\_calls} & Décision du modèle demandant l'exécution d'un outil. \\
+\texttt{tools.run\_tool} & Validation Pydantic et dispatch vers la bonne fonction
+Pandas. \\
+\texttt{ToolMessage} & Retour du résultat JSON au modèle dans la conversation
+LangChain. \\
+Pandas & Calcul réel : agrégation, filtrage, histogramme,
+\emph{value counts}, description. \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Conclusion}
+
+Le projet utilise bien LangChain comme couche d'orchestration. LangChain ne
+calcule pas les statistiques : il construit les prompts, représente les
+messages, transmet les spécifications d'outils au modèle Groq, reçoit les
+\texttt{tool\_calls}, puis réinjecte leurs résultats dans la conversation.
+Les calculs sont effectués par Pandas côté serveur et les résultats sont
+transformés en texte final par le modèle.
+
+\end{document}

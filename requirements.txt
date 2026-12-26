@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+python-multipart
+pandas
+ydata-profiling
+pyarrow
+openpyxl
+langchain-core
+langchain-groq
+python-dotenv
+reportlab

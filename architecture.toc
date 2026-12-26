@@ -1,0 +1,29 @@
+\babel@toc {french}{}\relax 
+\contentsline {section}{\numberline {1}Vue d'ensemble}{2}{section.1}%
+\contentsline {subsection}{\numberline {1.1}Sch\'ema g\'en\'eral}{2}{subsection.1.1}%
+\contentsline {subsection}{\numberline {1.2}Principe directeur}{2}{subsection.1.2}%
+\contentsline {section}{\numberline {2}R\^ole de chaque fichier}{2}{section.2}%
+\contentsline {section}{\numberline {3}Les r\'eglages (\texttt {config.py})}{4}{section.3}%
+\contentsline {section}{\numberline {4}Le d\'etail des modules}{4}{section.4}%
+\contentsline {subsection}{\numberline {4.1}\texttt {tools.py} : chargement et normalisation}{4}{subsection.4.1}%
+\contentsline {paragraph}{Encodage et d\'elimiteur.}{4}{section*.2}%
+\contentsline {paragraph}{Normalisation des colonnes.}{4}{section*.3}%
+\contentsline {paragraph}{Normalisation des valeurs.}{4}{section*.4}%
+\contentsline {subsection}{\numberline {4.2}\texttt {tools.py} : r\^oles des colonnes et profil}{4}{subsection.4.2}%
+\contentsline {paragraph}{R\^oles.}{4}{section*.5}%
+\contentsline {paragraph}{Profil.}{5}{section*.6}%
+\contentsline {paragraph}{R\'esum\'e pour le prompt.}{5}{section*.7}%
+\contentsline {subsection}{\numberline {4.3}\texttt {tools.py} : les cinq outils}{5}{subsection.4.3}%
+\contentsline {paragraph}{D\'efense en profondeur.}{5}{section*.8}%
+\contentsline {subsection}{\numberline {4.4}\texttt {llm.py} : prompts et boucle d'outils}{5}{subsection.4.4}%
+\contentsline {paragraph}{Prompt syst\`eme.}{5}{section*.9}%
+\contentsline {paragraph}{Boucle \texttt {\_chat}.}{6}{section*.10}%
+\contentsline {paragraph}{Contr\^ole de la r\'eponse.}{6}{section*.11}%
+\contentsline {paragraph}{Deux fonctions publiques.}{6}{section*.12}%
+\contentsline {subsection}{\numberline {4.5}\texttt {memory.py} et \texttt {models.py} : la persistance}{6}{subsection.4.5}%
+\contentsline {paragraph}{Connectivit\'e.}{6}{section*.13}%
+\contentsline {paragraph}{Historique.}{6}{section*.14}%
+\contentsline {section}{\numberline {5}Le parcours complet d'un upload}{7}{section.5}%
+\contentsline {section}{\numberline {6}Le parcours complet d'une question}{7}{section.6}%
+\contentsline {section}{\numberline {7}La boucle d'outils en sch\'ema}{7}{section.7}%
+\contentsline {section}{\numberline {8}S\'eparation des responsabilit\'es et points d'attention}{7}{section.8}%

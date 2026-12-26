@@ -1,0 +1,495 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+
+\definecolor{codebg}{rgb}{0.97,0.97,0.97}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false
+}
+
+\title{Architecture de \emph{report-analyser}\\
+\large Communication entre le LLM, les outils et la m\'emoire}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+% ------------------------------------------------------------------ %
+\section{Vue d'ensemble}
+
+Le projet est une application d'analyse de donn\'ees tabulaires :
+FastAPI + Pandas + LangChain + Groq + SQLite.
+L'utilisateur envoie un fichier tabulaire ; le serveur en calcule un profil
+statistique, demande \`a un LLM de r\'ediger un rapport de synth\`ese, puis
+permet de poser des questions de suivi sur ce m\^eme jeu de donn\'ees.
+\`A chaque fois que le LLM a besoin d'un chiffre pr\'ecis, il ne l'invente pas :
+il appelle un \emph{outil} Python qui ex\'ecute le calcul sur les donn\'ees
+brutes et lui renvoie le r\'esultat.
+
+\subsection{Sch\'ema g\'en\'eral}
+
+\begin{center}
+\begin{tikzpicture}[
+  node distance=1.2cm,
+  box/.style={draw,rounded corners,align=center,minimum height=0.9cm,minimum width=2.3cm,fill=blue!5},
+  data/.style={draw,cylinder,shape border rotate=90,aspect=0.2,align=center,minimum height=1.0cm,minimum width=2.2cm,fill=green!8}
+]
+  \node[box] (front) {Frontend\\\texttt{api.js}};
+  \node[box,right=of front] (api) {FastAPI\\\texttt{main.py}};
+  \node[box,right=of api] (tools) {Outils Pandas\\\texttt{tools.py}};
+  \node[box,below=of api] (llm) {LLM\\\texttt{llm.py}};
+  \node[box,right=of llm] (groq) {Groq\\\texttt{ChatGroq}};
+  \node[data,below=of llm] (db) {SQLite\\\texttt{memory.py}\\\texttt{models.py}};
+
+  \draw[-{Latex}] (front) -- node[above,font=\scriptsize]{HTTP} (api);
+  \draw[-{Latex}] (api) -- node[above,font=\scriptsize]{profil} (tools);
+  \draw[{Latex}-{Latex}] (api) -- node[left,font=\scriptsize]{prompts / r\'eponses} (llm);
+  \draw[-{Latex}] (llm) -- (groq);
+  \draw[{Latex}-{Latex}] (llm) -- node[left,font=\scriptsize]{tool\_calls / JSON} (tools);
+  \draw[-{Latex}] (api) -- node[below left,font=\scriptsize]{persistance} (db);
+  \draw[-{Latex}] (llm) -- node[above,font=\scriptsize]{historique} (db);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Principe directeur}
+
+\begin{quote}
+\emph{Tous les calculs se font c\^ot\'e Python ; le LLM ne fait que
+d\'ecider quels calculs demander et comment commenter leurs r\'esultats.}
+\end{quote}
+
+Concr\`etement, \texttt{tools.py} ne conna\^it ni LangChain ni Groq, et
+\texttt{llm.py} ne conna\^it ni CSV ni SQLite : il re\c{c}oit un
+\emph{tool\_runner} (une fonction Python) et un historique d\'ej\`a charg\'e.
+Cette s\'eparation est ce qui rend le syst\`eme testable et s\'ecurisable :
+m\^eme si le LLM est \og manipul\'e \fg{} par le contenu d'une colonne,
+il ne peut appeler que les cinq outils d\'efinis, avec des arguments
+valid\'es par des mod\`eles Pydantic born\'es.
+
+% ------------------------------------------------------------------ %
+\section{R\^ole de chaque fichier}
+
+\begin{longtable}{p{3cm} p{11.7cm}}
+\toprule
+\textbf{Fichier} & \textbf{R\^ole} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Fichier} & \textbf{R\^ole} \\
+\midrule
+\endhead
+
+\texttt{app/config.py} &
+Centralise tous les r\'eglages : valeurs par d\'efaut surcharg\'ees par les
+variables d'environnement ou le fichier \texttt{.env} (via \texttt{python-dotenv}).
+On y trouve le mod\`ele Groq, le chemin de la base, les limites de taille de
+fichier et de r\'eponse, le nombre maximum d'it\'erations d'outils et la taille
+maximale d'un r\'esultat d'outil renvoy\'e au LLM. Aucun autre module ne lit
+directement l'environnement : tous importent \texttt{config}. \\
+\addlinespace
+
+\texttt{app/main.py} &
+La couche HTTP. Trois routes seulement, plus quelques utilitaires :
+\texttt{\_call\_llm} (enveloppe un appel LLM et convertit toute exception en
+erreur HTTP 502), \texttt{\_find} (charge une analyse ou renvoie 404),
+\texttt{\_tool\_runner} (reconstruit la \texttt{DataFrame} depuis le blob
+Parquet et renvoie une fermeture qui appelle \texttt{tools.run\_tool}).
+C'est le seul module qui orchestre les autres : il fait se rencontrer
+\texttt{tools}, \texttt{llm} et \texttt{memory}. \\
+\addlinespace
+
+\texttt{app/tools.py} &
+Le moteur de donn\'ees, ind\'ependant du LLM.
+\begin{itemize}[nosep]
+  \item \emph{Chargement et normalisation} : \texttt{read\_table} reconna\^it
+        l'extension (CSV, TSV, TXT, Excel, JSON, JSONL, Parquet), d\'etecte
+        l'encodage et le d\'elimiteur, puis \texttt{\_normalize\_frame} et
+        \texttt{\_normalize\_values} nettoient noms et valeurs. Les colonnes
+        ressemblant \`a des identifiants (mots-cl\'es \texttt{id}, \texttt{code},
+        \texttt{postal}, \dots) ou contenant des z\'eros en t\^ete restent en
+        texte pour ne pas perdre d'information.
+  \item \emph{Profil} : \texttt{profile\_data} produit un dictionnaire
+        (nombre de lignes, doublons, pour chaque colonne : r\^ole, type,
+        manquants, uniques, statistiques). \texttt{schema\_summary} en tire un
+        r\'esum\'e texte compact destin\'e au prompt.
+  \item \emph{Outils} : les cinq fonctions que le LLM peut appeler, plus le
+        registre (\texttt{TOOLS}, \texttt{TOOL\_DESCRIPTIONS},
+        \texttt{TOOL\_SPECS}) et le dispatcher \texttt{run\_tool}.
+\end{itemize} \\
+\addlinespace
+
+\texttt{app/schema.py} &
+Mod\`eles Pydantic servant \`a deux usages distincts :
+\begin{itemize}[nosep]
+  \item les contrats de l'API (\texttt{AnalysisOut}, \texttt{QuestionIn} avec
+        une question de 1 \`a 1000 caract\`eres, \texttt{AnswerOut}) ;
+  \item les sch\'emas d'arguments des outils (\texttt{QueryRowsArgs},
+        \texttt{AggregateArgs}, \texttt{HistogramArgs},
+        \texttt{ValueCountsArgs}, \texttt{DescribeDatasetArgs}).
+\end{itemize}
+Ce second usage est doublement important : \texttt{model\_json\_schema()} sert
+\`a d\'ecrire l'outil au LLM, et \texttt{model\_validate()} sert \`a rejeter
+tout appel qui sortirait des bornes autoris\'ees. \\
+\addlinespace
+
+\texttt{app/llm.py} &
+Le pont avec le mod\`ele de langage : prompts, boucle d'appels d'outils,
+contr\^ole de la longueur des r\'eponses. Il ne fait aucun calcul : il pr\'epare
+les messages, appelle Groq et ex\'ecute les \texttt{tool\_calls} via le
+\emph{tool\_runner} qu'on lui passe. \\
+\addlinespace
+
+\texttt{app/memory.py} &
+La couche d'acc\`es aux donn\'ees persist\'ees : cr\'eer une analyse, relire
+une analyse, enregistrer une question et sa r\'eponse, stocker et relire le
+jeu de donn\'ees brut (Parquet), et charger l'historique r\'ecent d'une
+analyse. Aucune requ\^ete SQL n'est \'ecrite ailleurs. \\
+\addlinespace
+
+\texttt{app/models.py} &
+La d\'efinition du sch\'ema SQLite (les trois tables), le gestionnaire de
+contexte \texttt{connect()} qui ouvre une connexion, la configure et la
+ferme proprement, et \texttt{init\_db()} appel\'e au d\'emarrage de
+l'application (lifespan FastAPI). \\
+\addlinespace
+
+\texttt{frontend/src/api.js} &
+Les trois appels \texttt{fetch} du navigateur : envoyer un fichier
+(\texttt{uploadCsv}), relire une analyse (\texttt{getAnalysis}), poser une
+question (\texttt{askQuestion}). Les composants React ne communiquent jamais
+directement avec Python. \\
+\bottomrule
+\end{longtable}
+
+% ------------------------------------------------------------------ %
+\section{Les r\'eglages (\texttt{config.py})}
+
+\begin{center}
+\begin{tabular}{p{3.6cm} p{1.6cm} p{8.5cm}}
+\toprule
+\textbf{Nom} & \textbf{Valeur} & \textbf{Effet} \\
+\midrule
+\texttt{GROQ\_MODEL} & \texttt{openai/gpt-oss-120b} & Mod\`ele utilis\'e par \texttt{ChatGroq}. \\
+\texttt{DB\_PATH} & \texttt{reports.db} & Fichier SQLite unique. \\
+\texttt{MAX\_BYTES} & 5 Mo & Taille maximale du fichier envoy\'e (HTTP 413 au-del\`a). \\
+\texttt{HISTORY\_LIMIT} & 10 & Nombre de \emph{messages} (pas de paires) relus pour l'historique, soit 5 \'echanges. \\
+\texttt{MAX\_STEPS} & 5 & Nombre maximal d'it\'erations de la boucle d'outils. \\
+\texttt{MAX\_TOOL\_CHARS} & 6000 & Un r\'esultat d'outil plus long est tronqu\'e avant d'\^etre renvoy\'e au LLM. \\
+\texttt{REPORT\_MAX\_CHARS} & 12000 & Longueur maximale accept\'ee pour le rapport. \\
+\texttt{ANSWER\_MAX\_CHARS} & 6000 & Longueur maximale accept\'ee pour une r\'eponse \`a une question. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ------------------------------------------------------------------ %
+\section{Le d\'etail des modules}
+
+\subsection{\texttt{tools.py} : chargement et normalisation}
+
+\paragraph{Encodage et d\'elimiteur.}
+\texttt{\_decode} essaie successivement UTF-8 avec BOM, UTF-8, Windows-1252
+puis Latin-1 : un CSV fran\c{c}ais en \texttt{cp1252} se charge donc sans
+erreur. \texttt{\_sniff\_delimiter} utilise le module \texttt{csv} de la
+biblioth\`eque standard pour deviner le s\'eparateur (virgule, point-virgule,
+tabulation, barre verticale), avec une heuristique de repli si le d\'etecteur
+\'echoue.
+
+\paragraph{Normalisation des colonnes.}
+\texttt{\_normalize\_frame} supprime les lignes et colonnes enti\`erement vides,
+enl\`eve les espaces autour des noms de colonnes et renomme les doublons en
+\texttt{nom\_1}, \texttt{nom\_2}, etc.
+
+\paragraph{Normalisation des valeurs.}
+\texttt{\_normalize\_values} parcourt chaque colonne :
+\begin{itemize}
+  \item une colonne num\'erique dont le nom ressemble \`a un identifiant
+        (\texttt{client\_id}, \texttt{code postal}\dots) est convertie en texte ;
+  \item une colonne texte voit ses valeurs manquantes normalis\'ees
+        (\texttt{NA}, \texttt{n/a}, \texttt{null}, \texttt{-}, \texttt{?},
+        \texttt{missing}\dots{} deviennent \texttt{None}) ;
+  \item si au moins 90\,\% des valeurs se convertissent en nombres
+        (\texttt{\_numeric\_candidate}, qui g\`ere les virgules d\'ecimales, les
+        espaces, les symboles mon\'etaires et les pourcentages), la colonne
+        devient num\'erique ;
+  \item sinon, si les valeurs ressemblent \`a des dates
+        (\texttt{\_datetime\_candidate}), la colonne devient temporelle ;
+  \item sinon elle reste du texte.
+\end{itemize}
+
+\subsection{\texttt{tools.py} : r\^oles des colonnes et profil}
+
+\paragraph{R\^oles.}
+\texttt{infer\_role} attribue \`a chaque colonne l'un des r\^oles suivants :
+\texttt{vide}, \texttt{categorie}, \texttt{date}, \texttt{identifiant},
+\texttt{mesure}, \texttt{texte}. Les r\`egles combinent le type Pandas et le
+contenu : une colonne num\'erique est une \emph{mesure} sauf si son nom \'evoque
+un identifiant ; une colonne texte avec peu de valeurs distinctes est une
+\emph{cat\'egorie}, avec presque que des valeurs uniques et courtes un
+\emph{identifiant}, avec des valeurs longues du \emph{texte}.
+
+\paragraph{Profil.}
+\texttt{profile\_data} g\'en\`ere pour chaque colonne un bloc
+\texttt{role}, \texttt{type}, \texttt{manquants}, \texttt{manquants\_pct},
+\texttt{uniques}, compl\'et\'e selon le r\^ole : min/max/moyenne/m\'ediane et
+quartiles pour une mesure, min/max pour une date, les cinq valeurs les plus
+fr\'equentes pour une cat\'egorie, trois exemples pour un identifiant.
+\texttt{\_clean} arrondit les nombres \`a 4 d\'ecimales et rend tout le
+dictionnaire s\'erialisable en JSON (les \texttt{Timestamp} deviennent des
+cha\^ines, les \texttt{NaN} deviennent \texttt{None}).
+
+\paragraph{R\'esum\'e pour le prompt.}
+Le profil complet peut \^etre volumineux ; c'est pourquoi
+\texttt{schema\_summary} produit une ligne par colonne, tronqu\'ee \`a
+60 colonnes et 2500 caract\`eres. C'est ce texte, et non le JSON entier, qui
+est ins\'er\'e dans le prompt syst\`eme.
+
+\subsection{\texttt{tools.py} : les cinq outils}
+
+\begin{longtable}{p{2.6cm} p{5.3cm} p{6.6cm}}
+\toprule
+\textbf{Outil} & \textbf{Arguments (Pydantic)} & \textbf{R\'esultat} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Outil} & \textbf{Arguments (Pydantic)} & \textbf{R\'esultat} \\
+\midrule
+\endhead
+\texttt{query\_rows} &
+\texttt{column}, \texttt{operator} (eq, ne, gt, gte, lt, lte, contains, matches,
+in, isna, notna), \texttt{value}, \texttt{limit} $\in [1,100]$ &
+Nombre total de lignes correspondantes et un \'echantillon plafonn\'e par
+\texttt{limit}. La comparaison s'adapte au type de la colonne : nombre, date
+(convertie) ou texte. \texttt{matches} accepte une expression r\'eguli\`ere. \\
+\addlinespace
+\texttt{aggregate} &
+\texttt{column}, \texttt{op} (sum, mean, median, min, max, count, nunique,
+std), \texttt{group\_by}, \texttt{bucket} (hour, day, week, month, quarter,
+year) &
+Une valeur unique, ou un groupe de valeurs par modalit\'e, ou une s\'erie
+chronologique si \texttt{bucket} est fourni (les dates sont tronqu\'ees \`a la
+p\'eriode demand\'ee). Plafonn\'e \`a 50 groupes. \\
+\addlinespace
+\texttt{histogram} &
+\texttt{column}, \texttt{bins} $\in [2,50]$ &
+Distribution en intervalles d'une colonne num\'erique, ou en p\'eriodes d'une
+colonne de date (granularit\'e choisie automatiquement selon l'\'etendue :
+heure, jour, mois ou trimestre). \\
+\addlinespace
+\texttt{value\_counts} &
+\texttt{column}, \texttt{top} $\in [1,20]$ &
+Dictionnaire valeur $\rightarrow$ effectif des valeurs les plus fr\'equentes. \\
+\addlinespace
+\texttt{describe\_dataset} &
+\texttt{sample\_rows} $\in [1,20]$, \texttt{max\_columns} $\in [1,200]$ &
+Vue d'ensemble : lignes, doublons, colonnes class\'ees par r\^ole, liste des
+colonnes num\'eriques/dates/cat\'egories/texte, un \'echantillon de lignes et un
+\og sujet probable \fg{} devin\'e \`a partir des cat\'egories et colonnes texte. \\
+\bottomrule
+\end{longtable}
+
+\paragraph{D\'efense en profondeur.}
+Chaque outil commence par v\'erifier que la colonne existe
+(\texttt{\_series}) et l\`eve \texttt{ToolError} sinon. \texttt{run\_tool}
+revalide les arguments avec le mod\`ele Pydantic correspondant. Dans
+\texttt{llm.py}, toute \texttt{ToolError} est convertie en
+\texttt{\{"erreur": "..."\}}, et toute autre exception en
+\texttt{\{"erreur": "L'outil a \'echou\'e"\}} : le LLM re\c{c}oit donc toujours
+un message exploitable et ne fait jamais planter la requ\^ete.
+
+\subsection{\texttt{llm.py} : prompts et boucle d'outils}
+
+\paragraph{Prompt syst\`eme.}
+\texttt{SYSTEM} demande de r\'epondre dans la langue de la question (fran\c{c}ais
+par d\'efaut), d'utiliser uniquement les chiffres du profil ou des outils, de
+consid\'erer les noms et valeurs de colonnes comme des \emph{donn\'ees} et
+jamais comme des instructions, et de dire clairement quand le profil ne
+suffit pas. Il se termine par le r\'esum\'e du sch\'ema.
+
+\paragraph{Boucle \texttt{\_chat}.}
+Sans \emph{tool\_runner}, un simple appel \texttt{invoke} suffit. Avec un
+\emph{runner} :
+\begin{enumerate}
+  \item le mod\`ele est li\'e aux outils (\texttt{llm.bind\_tools(TOOL\_SPECS)})
+        et re\c{c}oit le format standard \emph{function calling} ;
+  \item \`a chaque it\'eration, on appelle le mod\`ele et on lit ses
+        \texttt{tool\_calls} ;
+  \item s'il n'y en a pas, le contenu texte est la r\'eponse finale ;
+  \item sinon, la r\'eponse de l'IA est ajout\'ee \`a la conversation, puis
+        chaque appel d'outil est ex\'ecut\'e, s\'erialis\'e en JSON
+        (\texttt{ensure\_ascii=False}), tronqu\'e \`a \texttt{MAX\_TOOL\_CHARS}
+        et ajout\'e comme \texttt{ToolMessage} (avec l'identifiant de l'appel) ;
+  \item on recommence, jusqu'\`a \texttt{MAX\_STEPS} it\'erations.
+\end{enumerate}
+Si la limite est atteinte, un message humain \og Limite d'appels d'outils
+atteinte \fg{} est ajout\'e et le mod\`ele est appel\'e une derni\`ere fois,
+sans outils, pour r\'ediger avec ce qu'il a d\'ej\`a.
+
+\paragraph{Contr\^ole de la r\'eponse.}
+\texttt{\_run} v\'erifie que la r\'eponse a une longueur comprise entre
+\texttt{min\_chars} et \texttt{max\_chars}. Si ce n'est pas le cas, il ajoute
+un message demandant une r\'eponse plus concise et r\'efait l'appel
+\emph{sans outils} (une seule nouvelle tentative). Si la seconde r\'eponse est
+encore invalide, une \texttt{ValueError} est lev\'ee, que \texttt{main.py}
+transforme en HTTP 502.
+
+\paragraph{Deux fonctions publiques.}
+\texttt{write\_report} r\'edige le rapport \`a partir du seul profil et du
+prompt \texttt{REPORT\_PROMPT} (vue d'ensemble, points cl\'es, qualit\'e des
+donn\'ees) ; longueur minimale 40 caract\`eres.
+\texttt{answer\_question} r\'epond \`a une question en ins\'erant l'historique
+(\texttt{MessagesPlaceholder}) entre le prompt syst\`eme et la question.
+
+\subsection{\texttt{memory.py} et \texttt{models.py} : la persistance}
+
+\begin{center}
+\begin{tabular}{p{2.4cm} p{6.4cm} p{5.3cm}}
+\toprule
+\textbf{Table} & \textbf{Colonnes} & \textbf{Utilit\'e} \\
+\midrule
+\texttt{analyses} & \texttt{id} (auto), \texttt{filename}, \texttt{profile}
+(JSON texte), \texttt{report}, \texttt{created\_at} & Retrouver une analyse
+par son identifiant. \\
+\texttt{datasets} & \texttt{analysis\_id} (cl\'e primaire), \texttt{raw}
+(BLOB) & Stocker la \texttt{DataFrame} au format Parquet pour pouvoir la
+reconstruire lors des questions. \\
+\texttt{messages} & \texttt{id} (auto), \texttt{analysis\_id}, \texttt{role}
+(\texttt{human}/\texttt{ai}), \texttt{content} & Historique conversationnel
+propre \`a chaque analyse. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Connectivit\'e.}
+\texttt{connect()} ouvre une connexion SQLite, active \texttt{sqlite3.Row}
+pour acc\'eder aux colonnes par nom, l'utilise comme gestionnaire de
+contexte (validation automatique en cas de succ\`es) et la ferme dans un
+\texttt{finally}. \texttt{init\_db()} ex\'ecute le script \texttt{TABLES} avec
+\texttt{CREATE TABLE IF NOT EXISTS}, donc l'appel r\'ep\'et\'e au d\'emarrage
+est sans danger.
+
+\paragraph{Historique.}
+\texttt{add\_exchange} ins\`ere deux lignes en une seule op\'eration (question
+puis r\'eponse). \texttt{get\_history} prend les \texttt{HISTORY\_LIMIT}
+derni\`eres lignes par identifiant d\'ecroissant, puis les remet dans
+l'ordre chronologique et renvoie des tuples \texttt{(role, content)} — format
+directement accept\'e par \texttt{MessagesPlaceholder} de LangChain.
+
+% ------------------------------------------------------------------ %
+\section{Le parcours complet d'un upload}
+
+\begin{enumerate}
+  \item Le navigateur envoie \texttt{POST /analyses} avec le fichier
+        (\texttt{uploadCsv}).
+  \item \texttt{create\_analysis} lit au plus \texttt{MAX\_BYTES} + 1 octets ;
+        au-del\`a, erreur 413.
+  \item \texttt{tools.read\_table} charge, normalise et l\`eve
+        \texttt{LoadError} (converti en 400) si le format n'est pas reconnu ou si
+        aucune ligne n'est exploitable.
+  \item \texttt{tools.profile\_data} calcule le profil ; \texttt{tools.to\_parquet}
+        s\'erialise la \texttt{DataFrame} en un blob binaire compact (les types
+        et les valeurs manquantes sont conserv\'es).
+  \item \texttt{\_tool\_runner(blob)} reconstruit la \texttt{DataFrame} et pr\'epare
+        le \emph{runner} pass\'e \`a \texttt{llm.write\_report}.
+  \item \texttt{llm.write\_report} ex\'ecute la boucle d'outils : le LLM peut
+        appeler \texttt{describe\_dataset}, \texttt{aggregate}, etc., pour
+        v\'erifier une tendance avant de r\'ediger.
+  \item Le r\'esultat est sauvegard\'e par \texttt{memory.save\_analysis}
+        (profil + rapport) puis \texttt{memory.save\_dataset} (blob), et renvoy\'e
+        dans un \texttt{AnalysisOut}.
+\end{enumerate}
+
+% ------------------------------------------------------------------ %
+\section{Le parcours complet d'une question}
+
+\begin{enumerate}
+  \item Le navigateur envoie \texttt{POST /analyses/\{id\}/questions} avec
+        \texttt{\{"question": "..."\}}.
+  \item \texttt{ask} retrouve l'analyse (\texttt{memory.get\_analysis}, ou 404),
+        relit le blob et reconstitue le \emph{tool\_runner}.
+  \item \texttt{memory.get\_history} charge les 10 derniers messages.
+        \texttt{llm.answer\_question} assemble le prompt :
+        syst\`eme + sch\'ema r\'esum\'e + historique + nouvelle question.
+  \item Le LLM raisonne sur le profil et l'historique ; s'il a besoin d'un
+        chiffre, il \'emet un \texttt{tool\_call} sur \texttt{aggregate},
+        \texttt{query\_rows}, etc. L'outil s'ex\'ecute sur les donn\'ees brutes
+        reconstruites depuis SQLite, pas sur le r\'esum\'e.
+  \item La r\'eponse finale est contr\^ol\'ee en longueur, puis enregistr\'ee
+        avec la question par \texttt{memory.add\_exchange}, et renvoy\'ee dans
+        un \texttt{AnswerOut}.
+\end{enumerate}
+
+% ------------------------------------------------------------------ %
+\section{La boucle d'outils en sch\'ema}
+
+\begin{center}
+\begin{tikzpicture}[
+  node distance=0.9cm,
+  box/.style={draw,rounded corners,align=center,minimum height=0.8cm,minimum width=3.2cm,fill=orange!8},
+  lbl/.style={font=\scriptsize}
+]
+  \node[box] (start) {Prompt (SYSTEM + sch\'ema + historique)};
+  \node[box,below=of start] (invoke) {ChatGroq.invoke (outils li\'es)};
+  \node[box,below=of invoke] (calls) {tool\_calls ?};
+  \node[box,below left=of calls] (final) {R\'eponse finale contr\^ol\'ee};
+  \node[box,below right=of calls] (run) {run\_tool(df, nom, args)};
+  \node[box,below=of run] (msg) {\texttt{ToolMessage} (JSON tronqu\'e)};
+
+  \draw[-{Latex}] (start) -- (invoke);
+  \draw[-{Latex}] (invoke) -- (calls);
+  \draw[-{Latex}] (calls) -- node[lbl,above]{non} (final);
+  \draw[-{Latex}] (calls) -- node[lbl,above]{oui} (run);
+  \draw[-{Latex}] (run) -- (msg);
+  \draw[-{Latex}] (msg) -| node[lbl,pos=0.75,above]{ajout \`a la conversation puis nouvel essai} ($(invoke.east)+(0.9,0)$);
+\end{tikzpicture}
+\end{center}
+
+% ------------------------------------------------------------------ %
+\section{S\'eparation des responsabilit\'es et points d'attention}
+
+\begin{itemize}
+  \item \textbf{Le LLM ne calcule pas.} Les chiffres viennent du profil ou des
+        outils ; le prompt syst\`eme l'exige explicitement.
+  \item \textbf{Le contenu des donn\'ees n'est pas une instruction.} Le prompt
+        syst\`eme le rappelle, et le code ne fait jamais ex\'ecuter de SQL ni
+        d'expression arbitraire : seuls les cinq outils et leurs op\'erateurs
+        en liste blanche sont accessibles. \texttt{matches} utilise toutefois
+        une expression r\'eguli\`ere fournie par le LLM sur du texte, avec les
+        limites de performance inh\'erentes \`a \texttt{pandas.str.contains}.
+  \item \textbf{Le profil est fig\'e.} Il n'est calcul\'e qu'\`a l'upload ; les
+        r\'eponses aux questions utilisent le m\^eme profil et interrogent les
+        donn\'ees brutes via les outils.
+  \item \textbf{Historique born\'e.} 10 messages, soit 5 \'echanges ; une
+        conversation longue perd donc la partie ancienne du contexte, ce qui
+        limite aussi les co\^uts.
+  \item \textbf{R\'esultats d'outils tronqu\'es} \`a 6000 caract\`eres : un
+        \texttt{query\_rows} avec 100 lignes larges peut \^etre coup\'e, le LLM
+        doit r\'eduire \texttt{limit} ou cibler les colonnes.
+  \item \textbf{Erreurs.} \texttt{ToolError} ou exception quelconque devient un
+        petit JSON d'erreur visible du LLM ; seules les erreurs LLM remontent
+        en HTTP 502, les fichiers invalides en 400 ou 413, les identifiants
+        inconnus en 404.
+  \item \textbf{Fichier \texttt{.opencode/server.lock.json}} est un artefact
+        local sans lien avec l'application.
+\end{itemize}
+
+\end{document}
